@@ -72,8 +72,7 @@ class BonjourAdvertiser(private val context: Context) {
         private const val AIRPLAY_TYPE = "_airplay._tcp.local."
     }
 
-    private val wifi: WifiManager =
-        context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var jmdns: JmDNS? = null
@@ -88,7 +87,8 @@ class BonjourAdvertiser(private val context: Context) {
     ) {
         require(hwAddr.size == 6) { "hwAddr must be 6 bytes (MAC-style)" }
         if (multicastLock == null) {
-            multicastLock = wifi.createMulticastLock(TAG).apply {
+            // Ethernet-only TVs may have no Wi-Fi service.
+            multicastLock = wifi?.createMulticastLock(TAG)?.apply {
                 setReferenceCounted(false)
                 acquire()
             }

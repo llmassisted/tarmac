@@ -34,7 +34,7 @@ import com.tarmac.R
 import com.tarmac.VideoPlayerActivity
 import com.tarmac.media.AudioPipeline
 import com.tarmac.media.DisplayCapabilities
-import kotlin.random.Random
+import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,7 +57,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         /**
          * Debounce window for network-change storms (e.g. Wi-Fi roam emits
          * onLost + onAvailable in rapid succession). Coalesce into one
-         * re-advertise so we don't thrash NsdManager.
+         * re-advertise so we don't thrash JmDNS.
          */
         private const val NET_CHANGE_DEBOUNCE_MS = 750L
 
@@ -70,18 +70,16 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         const val ACTION_DUMP_STATS = "com.tarmac.action.DUMP_STATS"
     }
 
-    // wakeLock is touched from both the JNI callback thread (onSessionState)
-    // and the main thread (onDestroy). @Volatile gives us the visibility we
-    // need; the acquire/release calls are idempotent so torn writes aren't a
-    // concern, but without @Volatile a racing session start could observe a
-    // null and create a second WakeLock.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    // Closing the callback queue serializes teardown with main-thread wake-lock changes.
+    @Volatile private var sessionCallbacks: SessionCallbacks? = null
+    @Volatile private var destroyed = false
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
     private var bonjour: BonjourAdvertiser? = null
     private var audioPipeline: AudioPipeline? = null
     @Volatile private var currentPin: String = ""
     @Volatile private var sessionState: AirPlayJni.SessionState = AirPlayJni.SessionState.IDLE
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private var connMgr: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -98,7 +96,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
     @Volatile private var lastBonjourArgs: BonjourArgs? = null
 
     private val reregisterBonjourTask = Runnable {
-        // Hop off the main thread for the actual NsdManager IPC — StrictMode's
+        // Hop off the main thread for the JmDNS socket operations — StrictMode's
         // detectNetwork() would otherwise flag this. The debounce itself runs
         // on main so the remove+post pair is race-free.
         lifecycleScope.launch { withContext(Dispatchers.IO) { reregisterBonjour() } }
@@ -133,6 +131,13 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
                 restartAirPlay()
             }
         }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            getString(R.string.service_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        nm.createNotificationChannel(channel)
         val notification = buildNotification(getString(R.string.service_running))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
@@ -149,14 +154,18 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        if (bonjour == null) startAirPlay()
+        // JmDNS registration does blocking network I/O.
+        lifecycleScope.launch(Dispatchers.IO) { startAirPlay() }
         return START_STICKY
     }
 
     @Synchronized
     private fun startAirPlay() {
+        if (destroyed || sessionCallbacks != null) return
+        sessionCallbacks = SessionCallbacks { mainHandler.post(it) }
         AirPlayJni.setListener(this)
-        currentPin = "%04d".format(Random.nextInt(0, 10_000))
+        // Zero disables PIN advertising in the native bridge.
+        currentPin = (SecureRandom().nextInt(9999) + 1).toString().padStart(4, '0')
         SessionStateBus.setPin(currentPin)
         SessionStateBus.setConnection(SessionStateBus.Connection.IDLE)
 
@@ -201,6 +210,9 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
 
     @Synchronized
     private fun stopAirPlay() {
+        sessionCallbacks?.close()
+        sessionCallbacks = null
+        AirPlayJni.setListener(null)
         // A fault-restart while ACTIVE tears down without an IDLE session
         // event, so the IDLE-path release in onSessionState() never fires —
         // release here too or the lock idles held until its 4h timeout.
@@ -212,7 +224,11 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         AirPlayJni.audioPipeline = null
         AirPlayJni.videoPipeline = null
         AirPlayJni.stopServer()
-        AirPlayJni.setListener(null)
+        AirPlayJni.clearBufferedVideo()
+        sessionState = AirPlayJni.SessionState.IDLE
+        sessionActiveStartElapsedMs = 0L
+        currentPin = ""
+        SessionStateBus.setPin("")
         audioPipeline?.stop()
         audioPipeline = null
         SessionStateBus.setConnection(SessionStateBus.Connection.IDLE)
@@ -228,6 +244,8 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         // the stop+start pair atomic against concurrent restarts and teardown.
         lifecycleScope.launch(Dispatchers.IO) {
             synchronized(this@TarmacService) {
+                // Cancellation alone cannot interrupt a coroutine waiting on this monitor.
+                if (destroyed) return@synchronized
                 stopAirPlay()
                 startAirPlay()
             }
@@ -235,16 +253,12 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
     }
 
     override fun onDestroy() {
+        destroyed = true
         PreferenceManager.getDefaultSharedPreferences(this)
             .unregisterOnSharedPreferenceChangeListener(prefListener)
         dumpReceiver?.let { runCatching { unregisterReceiver(it) } }
         dumpReceiver = null
-        // Belt-and-suspenders: stopAirPlay() already clears this, but if the
-        // service is destroyed via a path that skips it, a queued re-advertise
-        // could otherwise fire after teardown.
-        mainHandler.removeCallbacks(reregisterBonjourTask)
         stopAirPlay()
-        releaseSessionWakeLock()
         wakeLock = null
         super.onDestroy()
     }
@@ -289,7 +303,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         w.println("  wakelock held       : ${wakeLock?.isHeld == true}")
         w.println("  bonjour advertising : ${bonjour != null}")
         w.println("  network callback    : ${networkCallback != null}")
-        w.println("  device name / pin   : ${lastBonjourArgs?.deviceName} / $currentPin")
+        w.println("  device name         : ${lastBonjourArgs?.deviceName}")
         val caps = AirPlayJni.displayCaps
         w.println("  display caps        : 4k=${caps.supports4k} hdr10=${caps.supportsHdr10}")
 
@@ -351,7 +365,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
 
     /**
      * Listen for Wi-Fi drops / roams / TV wake-from-standby network events so
-     * the Bonjour advertisement follows the active interface. NsdManager
+     * the Bonjour advertisement follows the active interface. JmDNS
      * otherwise keeps the old registration bound to a disappeared netif, and
      * Mac clients see a stale service record until the OS times it out.
      *
@@ -417,7 +431,9 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
     override fun onPinDisplay(pin: String) {
         currentPin = pin
         SessionStateBus.setPin(pin)
-        updateNotification(getString(R.string.service_running) + " — PIN $pin")
+        sessionCallbacks?.post {
+            updateNotification(getString(R.string.service_running) + " — PIN $pin")
+        }
     }
 
     override fun onSessionState(state: AirPlayJni.SessionState) {
@@ -436,7 +452,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         // to return fast or they stall stopServer's exclusive lock. PowerManager,
         // NotificationManager and startActivity are blocking binder IPC, so defer
         // them to the main thread and let this callback return immediately.
-        mainHandler.post {
+        sessionCallbacks?.post {
             when (state) {
                 AirPlayJni.SessionState.ACTIVE -> {
                     acquireSessionWakeLock()
@@ -520,15 +536,6 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
     }
 
     private fun buildNotification(text: String): Notification {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                getString(R.string.service_channel_name),
-                NotificationManager.IMPORTANCE_LOW,
-            )
-            nm.createNotificationChannel(channel)
-        }
         val tapIntent = Intent(this, com.tarmac.MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
         }

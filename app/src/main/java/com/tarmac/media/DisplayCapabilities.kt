@@ -2,7 +2,6 @@ package com.tarmac.media
 
 import android.content.Context
 import android.hardware.display.DisplayManager
-import android.os.Build
 import android.view.Display
 
 /**
@@ -28,15 +27,10 @@ data class DisplayCapabilities(
             }.getOrNull() ?: return UNKNOWN
             val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return UNKNOWN
 
-            val supportsHdr10 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                // `supportedHdrTypes` deprecated on API 34+ but needed for minSdk 26 compat.
-                @Suppress("DEPRECATION")
-                display.hdrCapabilities?.supportedHdrTypes?.any {
-                    it == Display.HdrCapabilities.HDR_TYPE_HDR10
-                } == true
-            } else {
-                false
-            }
+            @Suppress("DEPRECATION") // Needed on API 26–33.
+            val supportsHdr10 = display.hdrCapabilities?.supportedHdrTypes?.any {
+                it == Display.HdrCapabilities.HDR_TYPE_HDR10
+            } == true
 
             val supports4k = display.supportedModes.any { mode ->
                 (mode.physicalWidth >= UHD_LONG && mode.physicalHeight >= UHD_SHORT) ||

@@ -270,7 +270,6 @@ raop_handler_pairpinstart(raop_conn_t *conn,
     if (raop->callbacks.display_pin) {
          raop->callbacks.display_pin(raop->callbacks.cls, pin);
     }
-    logger_log(raop->logger, LOGGER_INFO, "*** CLIENT MUST NOW ENTER PIN = \"%s\" AS AIRPLAY PASSWORD", pin);
 }
 
 static void
@@ -681,7 +680,6 @@ raop_handler_setup(raop_conn_t *conn,
                 if (raop->callbacks.display_pin) {
                     raop->callbacks.display_pin(raop->callbacks.cls, raop->random_pw);
                 }
-                logger_log(raop->logger, LOGGER_INFO, "*** CLIENT MUST NOW ENTER PIN = \"%s\" AS AIRPLAY PASSWORD", raop->random_pw);
                 raop->auth_fail_count++;
             }
 	    if (len && !conn->authenticated) {

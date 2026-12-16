@@ -10,7 +10,7 @@ High-quality **AirPlay receiver for Android TV**. Point your MacBook's Screen Mi
 
 Built for the Android TV boxes you actually use — Chromecast with Google TV, NVIDIA Shield, Fire TV Cube — without the stutter and sync problems of `AirScreen`.
 
-**Latest release:** [v1.0.0](https://github.com/llmassisted/tarmac/releases/tag/v1.0.0) — signed APK available on the release page.
+[Download the latest signed APK](https://github.com/llmassisted/tarmac/releases/latest).
 
 ## Architecture
 
@@ -57,7 +57,7 @@ TARMAC_RELEASE_KEY_PASSWORD=...
 Grab the signed APK from the [latest release](https://github.com/llmassisted/tarmac/releases/latest) and sideload it:
 
 ```sh
-adb install tarmac-v1.0.0.apk
+adb install -r path/to/downloaded.apk
 ```
 
 Or, for a local debug build:
@@ -66,13 +66,13 @@ Or, for a local debug build:
 adb install app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Open Tarmac on the TV. It advertises itself via Bonjour as `Tarmac` by default (configurable under Settings). On your Mac, open **Control Center → Screen Mirroring**, pick Tarmac, enter the on-screen PIN.
+Open Tarmac on the TV. It uses the TV’s device name for Bonjour discovery and falls back to `Tarmac`. You can change the name in Settings. On your Mac, open **Control Center → Screen Mirroring**, select that name, and enter the on-screen PIN.
 
 For extended desktop, open the Screen Mirroring submenu again while mirroring and choose **Use As Separate Display**.
 
 ## Diagnostics
 
-Debug builds expose runtime state two ways:
+Debug builds show live decoder statistics while mirroring. For a full report, use either command below. Pairing PINs are omitted from the report.
 
 ```sh
 # Full diagnostics report (sessions, codec stats, wake-lock state, network callback):
@@ -126,5 +126,3 @@ See [LICENSE](LICENSE) for the full text.
 - [x] Phase 4 — Extended display + AirPlay Video (ExoPlayer)
 - [x] Phase 5a — 4K HEVC + HDR10 static metadata + tunneled playback
 - [x] Phase 5b — Endurance hardening (session-scoped wake-lock, Wi-Fi roam recovery, pipeline fault self-healing, JNI callback lifecycle safety, dumpsys + adb diagnostics)
-
-Shipped as **v1.0.0**.

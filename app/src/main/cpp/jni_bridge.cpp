@@ -321,8 +321,8 @@ Java_com_tarmac_service_AirPlayJni_startServer(
     const char* name = env->GetStringUTFChars(deviceName, nullptr);
     jsize hwLen = env->GetArrayLength(hwAddr);
     jbyte* hwBytes = env->GetByteArrayElements(hwAddr, nullptr);
-    LOGI("startServer(name=%s, hwLen=%d, features=0x%llx, pin=%d)",
-         name ? name : "(null)", (int) hwLen, (long long) features, pin);
+    LOGI("startServer(name=%s, hwLen=%d, features=0x%llx)",
+         name ? name : "(null)", (int) hwLen, (long long) features);
 
     {
         std::unique_lock<std::shared_mutex> cb_lock(g_callback_mutex);

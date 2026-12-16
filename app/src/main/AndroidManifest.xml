@@ -19,7 +19,7 @@
         android:required="false" />
     <uses-feature
         android:name="android.hardware.wifi"
-        android:required="true" />
+        android:required="false" />
 
     <application
         android:name=".TarmacApplication"

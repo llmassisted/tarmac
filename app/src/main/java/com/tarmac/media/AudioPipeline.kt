@@ -102,13 +102,7 @@ class AudioPipeline(private val appContext: Context? = null) {
     )
 
     fun stats(): Stats {
-        val underruns = track?.let {
-            runCatching {
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                    it.underrunCount
-                } else -1
-            }.getOrDefault(-1)
-        } ?: -1
+        val underruns = runCatching { track?.underrunCount }.getOrNull() ?: -1
         return Stats(
             codecLabel = audioCodecLabel(currentCt),
             audioSessionId = audioSessionId,

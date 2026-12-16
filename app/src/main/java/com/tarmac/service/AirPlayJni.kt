@@ -63,7 +63,6 @@ object AirPlayJni {
         val bytes: ByteArray,
         val isH265: Boolean,
         val ntpTimeLocal: Long,
-        val isKeyFrame: Boolean,
     )
 
     /**
@@ -136,6 +135,11 @@ object AirPlayJni {
 
     external fun startServer(deviceName: String, hwAddr: ByteArray, features: Long, pin: Int, maxWidth: Int, maxHeight: Int): Int
     external fun stopServer()
+
+    /** Call after stopServer has drained the native video callbacks. */
+    fun clearBufferedVideo() {
+        synchronized(videoBufferLock) { videoBuffer.clear() }
+    }
     external fun nativeVersion(): String
 
     // --- Java -> Native queries (called by native /playback-info handler) -----
@@ -183,7 +187,7 @@ object AirPlayJni {
                 _videoPipeline?.submit(ByteBuffer.wrap(bytes), length, isH265, ntpTimeLocal)
                 return
             }
-            val frame = BufferedFrame(bytes, isH265, ntpTimeLocal, isKey)
+            val frame = BufferedFrame(bytes, isH265, ntpTimeLocal)
             if (isKey) {
                 // Fresh keyframe — start a clean GOP; older frames are stale.
                 videoBuffer.clear()
@@ -218,7 +222,6 @@ object AirPlayJni {
 
     @Suppress("unused")
     fun onPinDisplay(pin: String) {
-        Log.i(TAG, "onPinDisplay($pin)")
         listenerRef.get()?.onPinDisplay(pin)
     }
 
@@ -226,15 +229,13 @@ object AirPlayJni {
     fun onSessionState(state: Int) {
         val s = if (state == 1) SessionState.ACTIVE else SessionState.IDLE
         Log.i(TAG, "onSessionState($s)")
-        if (s == SessionState.IDLE) {
-            synchronized(videoBufferLock) { videoBuffer.clear() }
-        }
+        if (s == SessionState.IDLE) clearBufferedVideo()
         listenerRef.get()?.onSessionState(s)
     }
 
     @Suppress("unused")
     fun onVideoPlay(url: String, startSec: Float) {
-        Log.i(TAG, "onVideoPlay(url=$url, start=$startSec)")
+        Log.i(TAG, "onVideoPlay(start=$startSec)")
         listenerRef.get()?.onVideoPlay(url, startSec)
     }
 

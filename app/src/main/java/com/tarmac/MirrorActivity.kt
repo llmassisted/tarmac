@@ -1,17 +1,18 @@
 package com.tarmac
 
+import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
-import com.tarmac.media.AudioPipeline
 import com.tarmac.media.VideoPipeline
 import com.tarmac.service.AirPlayJni
 import com.tarmac.service.SessionStateBus
@@ -79,7 +80,6 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
                         if (snap.connection == SessionStateBus.Connection.IDLE) {
                             if (!isFinishing) {
                                 lastEvent = "session->IDLE (finishing)"
-                                debugTick.run()
                                 handler.removeCallbacks(finishRunnable)
                                 handler.postDelayed(finishRunnable, 3000)
                             }
@@ -91,8 +91,19 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
                     }
             }
         }
+    }
 
-        handler.post(debugTick)
+    override fun onStart() {
+        super.onStart()
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            debugOverlay.visibility = View.VISIBLE
+            handler.post(debugTick)
+        }
+    }
+
+    override fun onStop() {
+        handler.removeCallbacks(debugTick)
+        super.onStop()
     }
 
     override fun onDestroy() {
