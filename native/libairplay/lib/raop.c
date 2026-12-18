@@ -119,8 +119,19 @@ struct raop_conn_s {
     char *client_session_id;
     bool authenticated;
     bool have_active_remote;
+    bool mirroring;
 };
 typedef struct raop_conn_s raop_conn_t;
+
+/* Only a mirror stream owns the Android surface and wake lock. The HTTP
+ * thread also accepts short-lived discovery, pairing and feedback sockets. */
+static void set_mirroring(raop_conn_t *conn, bool active) {
+    if (conn->mirroring == active) return;
+    conn->mirroring = active;
+    raop_callbacks_t *cb = &conn->raop->callbacks;
+    void (*notify)(void *) = active ? cb->conn_init : cb->conn_destroy;
+    if (notify) notify(cb->cls);
+}
 
 #include "raop_handlers.h"
 #include "http_handlers.h"
@@ -179,10 +190,6 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
 
     conn->have_active_remote = false;
     
-    if (raop->callbacks.conn_init) {
-        raop->callbacks.conn_init(raop->callbacks.cls);
-    }
-
     return conn;
 }
 
@@ -267,8 +274,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     const char *host = http_request_get_header(request, "Host");
     hls_request =  (host && !cseq && !client_session_id);
 
-    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
-        if (cseq || ble) {
+    /* In nohold mode claiming RAOP ownership stops both media workers.
+     * Leave probes and pairing sockets unclassified until RTSP SETUP. */
+    bool probe = ble || (cseq && (strcmp(protocol, "RTSP/1.0") || strcmp(method, "SETUP")));
+    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN && !probe) {
+        if (cseq) {
             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
                 char ipaddr[40] = { '\0' };
                 utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, ipaddr, (int) (sizeof(ipaddr)));
@@ -395,7 +405,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         free(header_str);
     }
     
-    if (client_session_id) {
+    if (client_session_id && conn->client_session_id) {
         assert(!strcmp(client_session_id, conn->client_session_id));
     }
 
@@ -549,10 +559,6 @@ conn_destroy(void *ptr) {
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_DEBUG, "Destroying connection");
 
-    if (raop->callbacks.conn_destroy) {
-        raop->callbacks.conn_destroy(raop->callbacks.cls);
-    }
-
     if (conn->raop_rtp) {
         /* This is done in case TEARDOWN was not called */
         raop_rtp_destroy(conn->raop_rtp);
@@ -561,6 +567,7 @@ conn_destroy(void *ptr) {
         /* This is done in case TEARDOWN was not called */
         raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
     }
+    set_mirroring(conn, false);
     if (conn->raop_ntp) {
         raop_ntp_destroy(conn->raop_ntp);
     }

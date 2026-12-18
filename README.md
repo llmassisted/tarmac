@@ -1,14 +1,8 @@
 # Tarmac
 
-High-quality **AirPlay receiver for Android TV**. Point your MacBook's Screen Mirroring at Tarmac and get:
+Tarmac is an **AirPlay screen mirroring receiver for Android TV**. Select it from Screen Mirroring on your Mac to mirror the desktop or use the TV as a separate display.
 
-- 1080p60 and 4K (HEVC) mirroring
-- HDR10 passthrough
-- Hardware-tunneled HEVC decode for drift-free A/V sync
-- **Extended-display mode** — "Use As Separate Display" in macOS's AirPlay menu uses the TV as a second monitor
-- AirPlay Video streaming (Photos, Apple TV app, etc.)
-
-Built for the Android TV boxes you actually use — Chromecast with Google TV, NVIDIA Shield, Fire TV Cube — without the stutter and sync problems of `AirScreen`.
+The receiver accepts H.264 and HEVC. Resolution, frame rate, HDR10 metadata and hardware tunneling depend on the sender and TV. Direct AirPlay Video playback is currently disabled. To show a video, mirror the screen.
 
 [Download the latest signed APK](https://github.com/llmassisted/tarmac/releases/latest).
 
@@ -72,13 +66,13 @@ For extended desktop, open the Screen Mirroring submenu again while mirroring an
 
 ## Diagnostics
 
-Debug builds show live decoder statistics while mirroring. For a full report, use either command below. Pairing PINs are omitted from the report.
+Starting in v1.0.27, press the center button on the TV remote while mirroring to toggle decoder statistics. The overlay starts hidden in release builds. The service report omits pairing PINs.
 
 ```sh
 # Full diagnostics report (sessions, codec stats, wake-lock state, network callback):
 adb shell dumpsys activity service com.tarmac/.service.TarmacService
 
-# Same report mirrored to logcat via a NOT_EXPORTED broadcast:
+# Debug builds only. The private broadcast may be rejected for the ADB shell.
 adb shell am broadcast -p com.tarmac -a com.tarmac.action.DUMP_STATS
 ```
 
@@ -86,18 +80,7 @@ StrictMode thread + VM policies are installed on debuggable builds so disk/netwo
 
 ## Known issues
 
-A full-codebase review (2026-06-02, source-verified) targeted the three reported
-symptoms — first connection failing, mid-session stall requiring an AirPlay
-restart, and choppy A/V. **All confirmed findings were fixed in v1.0.25**: the
-VideoPipeline codec-lifecycle races (atomic teardown with callback-thread join
-and generation-guarded buffers, synchronized pre-configure state, GOP-safe
-overflow, eager recoverable-error reset), the AudioPipeline codec lock and
-failed-create retry, the reconnect-flap mirror teardown, main-thread ANR on
-restart, session-state binder IPC under the JNI lock, JNI exception safety, and
-the wake-lock / max-picture-size hardening.
-
-Fixes are verified by static analysis and build; not yet reproduced/validated
-on Android TV hardware.
+A user reported that picture and sound freeze together after 30–35 seconds in v1.0.25 and v1.0.26. The [mirroring review](MIRRORING_REVIEW.md) covers reproduced connection handling errors, v1.0.27 changes and the on-TV test plan. The exact trigger on the affected TV remains unconfirmed.
 
 ### Remaining (deliberate deferrals)
 
@@ -123,6 +106,6 @@ See [LICENSE](LICENSE) for the full text.
 - [x] Phase 1 — Android TV scaffolding + native build skeleton
 - [x] Phase 2 — JNI bridge, MediaCodec video, AudioTrack audio, Bonjour
 - [x] Phase 3 — Leanback UX (pairing PIN, status, settings)
-- [x] Phase 4 — Extended display + AirPlay Video (ExoPlayer)
+- [ ] Phase 4 — Extended display is implemented. Direct AirPlay Video remains disabled.
 - [x] Phase 5a — 4K HEVC + HDR10 static metadata + tunneled playback
 - [x] Phase 5b — Endurance hardening (session-scoped wake-lock, Wi-Fi roam recovery, pipeline fault self-healing, JNI callback lifecycle safety, dumpsys + adb diagnostics)

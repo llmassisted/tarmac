@@ -10,10 +10,11 @@ android {
 
     defaultConfig {
         applicationId = "com.tarmac"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 26
         targetSdk = 34
-        versionCode = 27
-        versionName = "1.0.26"
+        versionCode = 28
+        versionName = "1.0.27"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
@@ -112,6 +113,8 @@ dependencies {
     implementation(libs.media3.ui)
 
     testImplementation(libs.junit)
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation(libs.kotlinx.coroutines.test)
 
     // Prefab AAR providing OpenSSL 3.x (libcrypto + libssl) for the Android

@@ -111,15 +111,22 @@ object AirPlayJni {
         get() = _videoPipeline
         set(value) {
             synchronized(videoBufferLock) {
-                _videoPipeline = value
                 if (value != null) {
                     while (videoBuffer.isNotEmpty()) {
                         val f = videoBuffer.removeFirst()
                         value.submit(ByteBuffer.wrap(f.bytes), f.bytes.size, f.isH265, f.ntpTimeLocal)
                     }
                 }
+                // Publish only after draining. Live frames must not overtake the buffered IDR.
+                _videoPipeline = value
             }
         }
+
+    fun detachVideoPipeline(owner: VideoPipeline) {
+        synchronized(videoBufferLock) {
+            if (_videoPipeline === owner) _videoPipeline = null
+        }
+    }
 
     @Volatile var audioPipeline: AudioPipeline? = null
 
@@ -229,7 +236,14 @@ object AirPlayJni {
     fun onSessionState(state: Int) {
         val s = if (state == 1) SessionState.ACTIVE else SessionState.IDLE
         Log.i(TAG, "onSessionState($s)")
-        if (s == SessionState.IDLE) clearBufferedVideo()
+        if (s == SessionState.IDLE) {
+            // The old activity may remain visible for three seconds. Buffer the
+            // next sender's initial IDR until onNewIntent attaches a fresh codec.
+            synchronized(videoBufferLock) {
+                _videoPipeline = null
+                videoBuffer.clear()
+            }
+        }
         listenerRef.get()?.onSessionState(s)
     }
 

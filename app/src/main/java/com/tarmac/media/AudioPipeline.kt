@@ -3,11 +3,11 @@ package com.tarmac.media
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
-import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.SystemClock
 import android.util.Log
 import com.tarmac.service.Prefs
 import com.tarmac.service.SessionStateBus
@@ -59,7 +59,8 @@ class AudioPipeline(private val appContext: Context? = null) {
     }
 
     @Volatile private var codec: MediaCodec? = null
-    private var track: AudioTrack? = null
+    @Volatile private var track: AudioTrack? = null
+    private var retryTrackAtMs = 0L
     private val started = AtomicBoolean(false)
 
     // Guards codec/track lifecycle against the RAOP submit path. Without it,
@@ -115,18 +116,40 @@ class AudioPipeline(private val appContext: Context? = null) {
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
-        synchronized(codecLock) {
-            track = buildAudioTrack().also { it.play() }
+        ensureTrack()
+    }
+
+    // Audio routing can be unavailable at startup or change during playback.
+    // Keep discovery and video alive and retry only while frames are arriving.
+    private fun ensureTrack(): Boolean = synchronized(codecLock) {
+        if (!started.get()) return false
+        if (track != null) return true
+        val now = SystemClock.elapsedRealtime()
+        if (now < retryTrackAtMs) return false
+        var candidate: AudioTrack? = null
+        try {
+            candidate = buildAudioTrack()
+            candidate.play()
+            track = candidate
+            Log.i(TAG, "Audio output ready")
+            true
+        } catch (e: RuntimeException) {
+            candidate?.release()
+            retryTrackAtMs = now + 2_000L
+            Log.w(TAG, "Audio output unavailable, will retry during playback", e)
+            false
         }
-        Log.i(TAG, "AudioPipeline started")
     }
 
     fun stop() {
         if (!started.compareAndSet(true, false)) return
         synchronized(codecLock) {
-            codec?.runCatching { stop(); release() }
+            codec?.runCatching { stop() }
+            codec?.runCatching { release() }
             codec = null
-            track?.runCatching { stop(); release() }
+            track?.runCatching { stop() }
+            track?.runCatching { release() }
+            retryTrackAtMs = 0L
             track = null
             currentCt = -1
             previousFrameGated = false
@@ -136,10 +159,11 @@ class AudioPipeline(private val appContext: Context? = null) {
 
     fun submit(direct: ByteBuffer, length: Int, compressionType: Int, ntpTimeLocal: Long) {
         if (!started.get()) return
+        totalFramesIn.incrementAndGet()
+        if (track == null && !ensureTrack()) return
         if (compressionType != currentCt) {
             reconfigureCodec(compressionType)
         }
-        totalFramesIn.incrementAndGet()
         submitEncoded(direct, length, ntpTimeLocal)
     }
 
@@ -147,7 +171,8 @@ class AudioPipeline(private val appContext: Context? = null) {
         // Re-check under the lock: a concurrent stop() must not be followed
         // by a fresh codec we'd then leak.
         if (!started.get()) return
-        codec?.runCatching { stop(); release() }
+        codec?.runCatching { stop() }
+        codec?.runCatching { release() }
         codec = null
         currentCt = ct
         val mime = when (ct) {
@@ -177,12 +202,14 @@ class AudioPipeline(private val appContext: Context? = null) {
                 ))
             }
         }
+        var candidate: MediaCodec? = null
         try {
-            val c = MediaCodec.createDecoderByType(mime)
+            val c = MediaCodec.createDecoderByType(mime).also { candidate = it }
             c.configure(format, null, null, 0)
             c.start()
             codec = c
         } catch (t: Throwable) {
+            candidate?.runCatching { release() }
             Log.e(TAG, "Failed to configure audio codec for ct=$ct: ${t.message}")
             // Leave currentCt unset so the next frame of this compression type
             // retries configuration instead of matching currentCt and silently
@@ -218,20 +245,29 @@ class AudioPipeline(private val appContext: Context? = null) {
             var outIdx = c.dequeueOutputBuffer(info, 0)
             while (outIdx != MediaCodec.INFO_TRY_AGAIN_LATER) {
                 if (outIdx >= 0) {
-                    val outBuf = c.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0) {
-                        val pcm = ByteArray(info.size)
-                        outBuf.position(info.offset)
-                        outBuf.get(pcm, 0, info.size)
-                        applyNoiseGate(pcm)
-                        // Blocking write so a momentarily full AudioTrack buffer
-                        // back-pressures decode instead of silently discarding
-                        // PCM (WRITE_NON_BLOCKING returns a short count we'd drop,
-                        // which underruns the track and glitches the audio).
-                        track?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
-                        totalPcmBytesOut.addAndGet(pcm.size.toLong())
+                    try {
+                        val outBuf = c.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            val pcm = ByteArray(info.size)
+                            outBuf.position(info.offset)
+                            outBuf.get(pcm, 0, info.size)
+                            applyNoiseGate(pcm)
+                            // Blocking write so a momentarily full AudioTrack buffer
+                            // back-pressures decode instead of silently discarding
+                            // PCM (WRITE_NON_BLOCKING returns a short count we'd drop,
+                            // which underruns the track and glitches the audio).
+                            val written = track?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING) ?: 0
+                            if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                track?.release()
+                                track = null
+                                return
+                            }
+                            check(written > 0) { "AudioTrack.write returned $written" }
+                            totalPcmBytesOut.addAndGet(written.toLong())
+                        }
+                    } finally {
+                        c.releaseOutputBuffer(outIdx, false)
                     }
-                    c.releaseOutputBuffer(outIdx, false)
                 }
                 outIdx = c.dequeueOutputBuffer(info, 0)
             }

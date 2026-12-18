@@ -955,7 +955,7 @@ raop_handler_setup(raop_conn_t *conn,
                 if (conn->raop_rtp_mirror) {
                     raop_rtp_mirror_init_aes(conn->raop_rtp_mirror, &stream_connection_id);
                     raop_rtp_mirror_start(conn->raop_rtp_mirror, &dport, raop->clientFPSdata);
-                    logger_log(raop->logger, LOGGER_DEBUG, "Mirroring initialized successfully");
+                    if (dport) set_mirroring(conn, true);
                 } else {
                     logger_log(raop->logger, LOGGER_ERR, "Mirroring not initialized at SETUP, playing will fail!");
                     http_response_set_disconnect(response, 1);
@@ -1275,7 +1275,8 @@ raop_handler_teardown(raop_conn_t *conn,
                 raop->callbacks.audio_stop_coverart_rendering(raop->callbacks.cls);
             }
         }
-    } else if (teardown_110) {
+    }
+    if (teardown_110) {
         if (raop->hls_pending) {
             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
         } else {
@@ -1285,7 +1286,8 @@ raop_handler_teardown(raop_conn_t *conn,
         /* Stop our video RTP session */
             raop_rtp_mirror_stop(conn->raop_rtp_mirror);
         }
-    } else {
+        set_mirroring(conn, false);
+    } else if (!teardown_96) {
         /* Destroy our sessions */
         if (conn->raop_rtp) {
             raop_rtp_destroy(conn->raop_rtp);
@@ -1295,6 +1297,7 @@ raop_handler_teardown(raop_conn_t *conn,
             raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
             conn->raop_rtp_mirror = NULL;
         }
+        set_mirroring(conn, false);
         /* shut down any HLS connections */
         int hls_count = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_HLS);
         if (hls_count) {

@@ -1,6 +1,8 @@
 package com.tarmac
 
+import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.view.KeyEvent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -25,6 +27,7 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
     private lateinit var debugOverlay: TextView
     private var pipeline: VideoPipeline? = null
     private val handler = Handler(Looper.getMainLooper())
+    private var showStats = false
     private var lastRendered = 0L
     private var stalledSince: Long? = null
     @Volatile private var lastEvent = "init"
@@ -53,6 +56,7 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
                     "\naudio:${a.codecLabel} in:${a.totalFramesIn} pcm:${a.totalPcmBytesOut} err:${a.totalDecoderErrors}"
                 } ?: "\naudio: none"
                 debugOverlay.text = "${s.mime} ${s.width}x${s.height}" +
+                    "\nreceived:${s.receivedFrames} resets:${s.resets}" +
                     "\nin:${s.totalSubmits} out:${rendered} drop:${s.totalDroppedFrames} err:${s.totalDecoderErrors}" +
                     "\nhdr:${s.hdrActive}$stallLabel" +
                     audioLine +
@@ -70,6 +74,7 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
         setContentView(R.layout.activity_mirror)
         surfaceView = findViewById(R.id.mirror_surface)
         debugOverlay = findViewById(R.id.debug_overlay)
+        showStats = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         surfaceView.holder.addCallback(this)
 
         lifecycleScope.launch {
@@ -95,9 +100,33 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
 
     override fun onStart() {
         super.onStart()
-        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-            debugOverlay.visibility = View.VISIBLE
-            handler.post(debugTick)
+        updateOverlay()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            if (event.repeatCount == 0) {
+                showStats = !showStats
+                updateOverlay()
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun updateOverlay() {
+        handler.removeCallbacks(debugTick)
+        debugOverlay.visibility = if (showStats) View.VISIBLE else View.GONE
+        if (showStats) handler.post(debugTick)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // singleTask can reuse the same surface during the disconnect grace period.
+        // The new sender needs fresh decoder state and the current audio session.
+        if (pipeline != null && surfaceView.holder.surface.isValid) {
+            detachPipeline()
+            attachPipeline(surfaceView.holder)
         }
     }
 
@@ -112,7 +141,13 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        attachPipeline(holder)
+    }
+
+    private fun attachPipeline(holder: SurfaceHolder) {
         lastEvent = "surfaceCreated"
+        lastRendered = 0
+        stalledSince = null
         val p = VideoPipeline(
             holder.surface,
             applicationContext,
@@ -133,8 +168,12 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        detachPipeline()
+    }
+
+    private fun detachPipeline() {
         lastEvent = "surfaceDestroyed"
-        AirPlayJni.videoPipeline = null
+        pipeline?.let { AirPlayJni.detachVideoPipeline(it) }
         pipeline?.stop()
         pipeline = null
     }

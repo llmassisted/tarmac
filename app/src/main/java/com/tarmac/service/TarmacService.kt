@@ -13,6 +13,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.LinkProperties
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
@@ -312,6 +313,8 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
             w.println("  mime                : ${s.mime}")
             w.println("  size                : ${s.width}x${s.height}")
             w.println("  hdr active          : ${s.hdrActive}")
+            w.println("  received / dropped  : ${s.receivedFrames} / ${s.totalDroppedFrames}")
+            w.println("  decoder resets      : ${s.resets}")
             w.println("  submits             : ${s.totalSubmits}")
             w.println("  rendered frames     : ${s.totalRenderedFrames}")
             w.println("  decoder errors      : ${s.totalDecoderErrors}")
@@ -382,10 +385,20 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
             .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) { scheduleReregister("onAvailable") }
-            override fun onLost(network: Network) { scheduleReregister("onLost") }
-            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                scheduleReregister("onCapabilitiesChanged")
+            // Signal strength and bandwidth can change frequently during playback.
+            // Rebind JmDNS only when the network or its IPv4 addresses change.
+            private val addresses = mutableMapOf<Network, Set<String>>()
+
+            override fun onLost(network: Network) {
+                addresses.remove(network)
+                scheduleReregister("onLost")
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, props: LinkProperties) {
+                val current = props.linkAddresses.mapNotNull {
+                    (it.address as? java.net.Inet4Address)?.hostAddress
+                }.toSet()
+                if (addresses.put(network, current) != current) scheduleReregister("IPv4 change")
             }
         }
         runCatching { cm.registerNetworkCallback(request, cb) }
@@ -453,6 +466,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
         // NotificationManager and startActivity are blocking binder IPC, so defer
         // them to the main thread and let this callback return immediately.
         sessionCallbacks?.post {
+            if (state != sessionState) return@post
             when (state) {
                 AirPlayJni.SessionState.ACTIVE -> {
                     acquireSessionWakeLock()

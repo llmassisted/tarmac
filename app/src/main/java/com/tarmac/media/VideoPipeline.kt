@@ -58,21 +58,12 @@ class VideoPipeline(
         private const val FHD_H = 1080
         private const val UHD_W = 3840
         private const val UHD_H = 2160
-        private const val DEQUEUE_TIMEOUT_US = 1_000L
         private const val STATS_INTERVAL_MS = 1_000L
 
         // Enough to cover the initial IDR plus any delayed SEI. At 60fps this
         // is ~260ms of startup buffering before we give up and configure in
         // whatever state we have.
         private const val MAX_PRECONFIG_SUBMITS = 16
-
-        /**
-         * Consecutive submit errors at which we give up on the current codec
-         * state and ask the service to restart the session. Covers the case
-         * where the codec has silently entered an error state without raising
-         * a non-recoverable CodecException.
-         */
-        private const val FATAL_ERROR_THRESHOLD = 10
 
         /**
          * Frame-pacing cushion. Decoded frames are scheduled for display at
@@ -143,14 +134,12 @@ class VideoPipeline(
     // the next keyframe re-anchors the decoder. Guarded by codecLock.
     private var droppingUntilKeyframe = false
 
-    // Set by onError for recoverable codec errors so the next submit resets
-    // the codec immediately instead of leaving it dead until the stall
-    // detector's >=60-submit / 3s-silence gates fire. The reset must not run
-    // on the codec callback thread (teardown joins it), hence the handoff.
-    @Volatile private var resetRequested = false
-
-    @Volatile private var lastOutputTimeMs: Long = 0L
-    @Volatile private var lastResetTimeMs: Long = 0L
+    private val stallDetector = VideoStallDetector()
+    private var tunneled = false
+    private var resetRequested = false
+    private var lastResetTimeMs = 0L
+    private val receivedFrames = AtomicLong()
+    private val resets = AtomicLong()
 
     // Frame-pacing anchor mapping stream PTS (µs, on UxPlay's local NTP clock)
     // onto System.nanoTime(). Established on the first rendered frame and reset
@@ -170,13 +159,14 @@ class VideoPipeline(
     private fun newCodecCallback(generation: Int) = object : MediaCodec.Callback() {
         override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
             synchronized(codecLock) {
-                if (generation != codecGeneration) return
+                if (generation != codecGeneration || mc !== codec) return
                 val p = asyncInput.removeFirstOrNull()
                 if (p != null) {
                     try {
                         fillInputBuffer(mc, index, p)
                     } catch (t: Throwable) {
                         totalDecoderErrors.incrementAndGet()
+                        resetRequested = true
                         Log.w(TAG, "async input fill failed: ${t.message}")
                     }
                 } else {
@@ -185,26 +175,24 @@ class VideoPipeline(
             }
         }
         override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+            synchronized(codecLock) { if (generation != codecGeneration || mc !== codec) return }
             // Render at the frame's paced wall-clock time instead of "now" so a
             // burst of decoded frames is spread back out to the stream cadence.
             try {
                 mc.releaseOutputBuffer(index, computeRenderTimestamp(info.presentationTimeUs))
                 totalRenderedFrames.incrementAndGet()
-                lastOutputTimeMs = SystemClock.elapsedRealtime()
+                synchronized(codecLock) { if (mc === codec) stallDetector.output() }
             } catch (t: Throwable) {
                 totalDecoderErrors.incrementAndGet()
                 Log.w(TAG, "releaseOutputBuffer failed: ${t.message}")
             }
         }
         override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-            totalDecoderErrors.incrementAndGet()
-            Log.e(TAG, "codec error: ${e.diagnosticInfo}")
-            if (e.isRecoverable) {
-                // Don't sit on a dead codec until the stall detector fires
-                // (multi-second freeze) — ask the next submit to reset now.
-                resetRequested = true
-            } else {
-                onFatalError?.invoke(e)
+            synchronized(codecLock) {
+                if (generation != codecGeneration || mc !== codec) return
+                totalDecoderErrors.incrementAndGet()
+                Log.e(TAG, "codec error: ${e.diagnosticInfo}")
+                if (e.isRecoverable) resetRequested = true else onFatalError?.invoke(e)
             }
         }
         override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
@@ -225,6 +213,8 @@ class VideoPipeline(
         val width: Int,
         val height: Int,
         val hdrActive: Boolean,
+        val receivedFrames: Long,
+        val resets: Long,
         val totalSubmits: Long,
         val totalRenderedFrames: Long,
         val totalDecoderErrors: Long,
@@ -235,7 +225,9 @@ class VideoPipeline(
         mime = currentMime,
         width = width,
         height = height,
-        hdrActive = hdrEnabled,
+        hdrActive = hdrEnabled && configuredHdrBlob != null,
+        receivedFrames = receivedFrames.get(),
+        resets = resets.get(),
         totalSubmits = totalSubmits.get(),
         totalRenderedFrames = totalRenderedFrames.get(),
         totalDecoderErrors = totalDecoderErrors.get(),
@@ -245,7 +237,6 @@ class VideoPipeline(
     fun start(useHevc: Boolean = false) {
         if (!started.compareAndSet(false, true)) return
         val ctx = appContext
-        val forceHevc = ctx?.let { Prefs.forceH265(it) } ?: false
         val hdrPrefOn = ctx?.let { Prefs.hdrEnabled(it) } ?: false
 
         val caps = presetCaps ?: DisplayCapabilities.probe(ctx)
@@ -253,8 +244,7 @@ class VideoPipeline(
         displaySupports4k = caps.supports4k
         hdrEnabled = hdrPrefOn && displaySupportsHdr10
 
-        val effectiveHevc = useHevc || forceHevc
-        currentMime = if (effectiveHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        currentMime = if (useHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         width = FHD_W
         height = FHD_H
 
@@ -269,12 +259,11 @@ class VideoPipeline(
         publishStats(reset = true)
     }
 
+    @Synchronized
     fun stop() {
         if (!started.compareAndSet(true, false)) return
         releaseCodecAndThread()
         synchronized(codecLock) { clearPendingLocked() }
-        lastOutputTimeMs = 0L
-        lastResetTimeMs = 0L
         pacingAnchorNs = 0L
     }
 
@@ -297,11 +286,14 @@ class VideoPipeline(
             codecGeneration++
             oldCodec = codec
             codec = null
+            configuredHdrBlob = null
             oldThread = codecThread
             codecThread = null
             asyncInput.clear()
             freeInputBuffers.clear()
             droppingUntilKeyframe = false
+            resetRequested = false
+            stallDetector.output()
         }
         oldThread?.let {
             it.quitSafely()
@@ -312,7 +304,8 @@ class VideoPipeline(
                 runCatching { it.join(1_000) }
             }
         }
-        oldCodec?.runCatching { stop(); release() }
+        oldCodec?.runCatching { stop() }
+        oldCodec?.runCatching { release() }
     }
 
     /** Guarded by codecLock. */
@@ -323,6 +316,7 @@ class VideoPipeline(
         pendingHdrBlob = null
     }
 
+    @Synchronized
     fun submit(direct: ByteBuffer, length: Int, isH265: Boolean, ntpTimeLocal: Long) {
         if (!started.get() || length <= 0) return
         val expectedMime = if (isH265) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -330,6 +324,10 @@ class VideoPipeline(
             stop()
             start(useHevc = isH265)
         }
+        receivedFrames.incrementAndGet()
+        // Check before queuing, including while dropping frames after overflow.
+        // A keyframe arriving on this call can immediately configure the replacement.
+        maybeResetOnStall()
         val ptsUs = ntpTimeLocal / 1000L
 
         // The buffer-vs-submit decision must be made under codecLock: during
@@ -337,13 +335,22 @@ class VideoPipeline(
         // unlocked check would let two of them race bufferForConfig's
         // mutation of `pending` (or buffer a frame that configureAndFlush
         // already flushed past).
-        val configured = synchronized(codecLock) {
-            if (codec == null) {
-                bufferForConfigLocked(direct, length, ptsUs, isH265)
-                false
-            } else {
-                true
+        val configured = try {
+            synchronized(codecLock) {
+                if (codec == null) {
+                    bufferForConfigLocked(direct, length, ptsUs, isH265)
+                    false
+                } else {
+                    true
+                }
             }
+        } catch (failure: Exception) {
+            // Never accumulate a callback thread per failed configure.
+            totalDecoderErrors.incrementAndGet()
+            Log.e(TAG, "Video configuration failed", failure)
+            stop()
+            onFatalError?.invoke(failure)
+            return
         }
         if (configured) submitToCodec(direct, length, ptsUs)
     }
@@ -403,14 +410,13 @@ class VideoPipeline(
         val thread = HandlerThread("VideoCodec").also { it.start() }
         codecThread = thread
         val handler = Handler(thread.looper)
-        val now = SystemClock.elapsedRealtime()
-        lastOutputTimeMs = now
-        lastResetTimeMs = now
+        stallDetector.output()
         pacingAnchorNs = 0L
 
         configuredHdrBlob = hdrBlob
-        codec = tryTunneledConfigure(hdrBlob, handler, generation)
-            ?: configureStandard(hdrBlob, handler, generation)
+        val hardwareSync = tryTunneledConfigure(hdrBlob, handler, generation)
+        tunneled = hardwareSync != null
+        codec = hardwareSync ?: configureStandard(hdrBlob, handler, generation)
 
         Log.i(
             TAG,
@@ -442,13 +448,11 @@ class VideoPipeline(
             )
             setInteger(MediaFormat.KEY_MAX_WIDTH, maxW)
             setInteger(MediaFormat.KEY_MAX_HEIGHT, maxH)
-            if (hdrEnabled) {
+            if (hdrEnabled && hdrBlob != null) {
                 setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
-                if (hdrBlob != null) {
-                    setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(hdrBlob))
-                }
+                setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(hdrBlob))
             }
         }
     }
@@ -494,8 +498,8 @@ class VideoPipeline(
             Log.w(TAG, "Tunneled HEVC configure rejected (${e.message}); falling back to non-tunneled")
             c?.runCatching { release() } // don't leak the half-configured codec
             null
-        } catch (e: MediaCodec.CodecException) {
-            Log.w(TAG, "Tunneled HEVC configure rejected (${e.diagnosticInfo}); falling back to non-tunneled")
+        } catch (e: IllegalArgumentException) {
+            Log.w(TAG, "Unsupported tunneled HEVC format: ${e.message}")
             c?.runCatching { release() }
             null
         }
@@ -503,15 +507,20 @@ class VideoPipeline(
 
     private fun configureStandard(hdrBlob: ByteArray?, handler: Handler, generation: Int): MediaCodec {
         val format = buildBaseFormat(hdrBlob)
-        return MediaCodec.createDecoderByType(currentMime).also {
-            it.setCallback(newCodecCallback(generation), handler)
-            it.configure(format, outputSurface, null, 0)
-            it.start()
+        val decoder = MediaCodec.createDecoderByType(currentMime)
+        try {
+            decoder.setCallback(newCodecCallback(generation), handler)
+            decoder.configure(format, outputSurface, null, 0)
+            decoder.start()
+            return decoder
+        } catch (failure: Exception) {
+            runCatching { decoder.release() }
+            throw failure
         }
     }
 
     private fun fillInputBuffer(mc: MediaCodec, index: Int, p: Pending) {
-        val buf = mc.getInputBuffer(index) ?: return
+        val buf = checkNotNull(mc.getInputBuffer(index))
         buf.clear()
         buf.put(p.bytes, 0, p.bytes.size)
         mc.queueInputBuffer(index, 0, p.bytes.size, p.ptsUs, 0)
@@ -544,6 +553,7 @@ class VideoPipeline(
                     fillInputBuffer(c, idx, p)
                 } catch (t: Throwable) {
                     totalDecoderErrors.incrementAndGet()
+                    resetRequested = true
                     Log.w(TAG, "submit failed: ${t.message}")
                 }
             } else if (asyncInput.size > 30) {
@@ -566,7 +576,6 @@ class VideoPipeline(
             }
         }
         maybePublishStats()
-        maybeResetOnStall()
     }
 
     /**
@@ -635,24 +644,18 @@ class VideoPipeline(
 
     private fun maybeResetOnStall() {
         val now = SystemClock.elapsedRealtime()
-        val eager = resetRequested
-        if (!eager) {
-            val outputTime = lastOutputTimeMs
-            if (outputTime == 0L || totalSubmits.get() < 60) return
-            if (now - outputTime < 3_000) return
+        val eager = synchronized(codecLock) {
+            if (codec == null) return
+            // Tunneled decoders render directly and may never issue output callbacks.
+            if (!resetRequested && (tunneled || !stallDetector.input(now))) return
+            if (lastResetTimeMs != 0L && now - lastResetTimeMs < 10_000L) return
+            resetRequested
         }
-        // Cooldown applies to eager resets too so a codec that errors on
-        // every configure can't thrash through reset loops.
-        if (now - lastResetTimeMs < 10_000) return
-
-        Log.w(TAG, (if (eager) "Recoverable codec error" else "Video stall") +
-            ": ${totalSubmits.get()} submitted, " +
-            "${totalRenderedFrames.get()} rendered — resetting to pre-configure")
-        resetRequested = false
+        Log.w(TAG, "Resetting video decoder (recoverable error=$eager)")
+        resets.incrementAndGet()
         lastResetTimeMs = now
         releaseCodecAndThread()
         synchronized(codecLock) { clearPendingLocked() }
-        lastOutputTimeMs = now
     }
 
     private fun maybePublishStats() {
