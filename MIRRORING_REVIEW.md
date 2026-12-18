@@ -23,7 +23,15 @@ Run `bash native/tests/run-session-test.sh` with a host C compiler and OpenSSL 3
 
 Run `./gradlew :app:testDebugUnitTest :app:lintDebug :app:lintVitalRelease :app:assembleRelease`. The detector tests simulate a minute of moving video, a long quiet desktop, a blocked decoder and a gap during backlog. They do not exercise MediaCodec hardware.
 
-## Emulator results
+## v1.0.28 follow-up
+
+On the Sony KD-43X74, only received frames continued increasing. Of 2,200 arrivals, 619 reached the codec, 618 were output, 267 were counted as discarded, and the decoder reset once without reporting an error. Version 1.0.27 did not count frames rejected while waiting for the next keyframe after a reset.
+
+The earlier fixture had an IDR every second, masking indefinite waits. The new Android test uses a 2,200-frame AVC clip with one IDR and a burst of 82 submissions starting at frame index 619. The older implementation failed during startup with one reset and no output. On v1.0.28 all 2,200 frames reached the decoder. At the final sample it had released 1,371 frames for display and skipped 826 presentations, with three still pending and no compressed frame drops, resets or errors. The emulator clock jumped near the end, so this measures progress, not throughput. The quick reconnect also passed.
+
+When the codec queue fills, the video receive thread now waits for decoder capacity. This can increase latency under sustained load. The display can skip stale decoded output without losing the references required for the next frame. A genuinely failed decoder can still require a fresh keyframe or reconnect. Physical TV and audio verification remain outstanding.
+
+## v1.0.27 emulator results
 
 A temporary Android 16 phone emulator initially rejected AudioTrack creation. The receiver now retries unavailable audio output while media arrives and keeps video and discovery available. The signed v1.0.27 APK installed over v1.0.26, started the foreground service, advertised both Bonjour records and answered RTSP OPTIONS without activating mirroring.
 

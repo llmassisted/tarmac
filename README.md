@@ -80,7 +80,7 @@ StrictMode thread + VM policies are installed on debuggable builds so disk/netwo
 
 ## Known issues
 
-A user reported that picture and sound freeze together after 30–35 seconds in v1.0.25 and v1.0.26. The [mirroring review](MIRRORING_REVIEW.md) covers reproduced connection handling errors, v1.0.27 changes and the on-TV test plan. The exact trigger on the affected TV remains unconfirmed.
+A user reported that picture and sound freeze together after 30–35 seconds in v1.0.25 through v1.0.27. Version 1.0.28 preserves compressed frames during queue overload. The overlay distinguishes skipped presentations (skip) from discarded input (drop). The [mirroring review](MIRRORING_REVIEW.md) covers reproduced connection handling errors, v1.0.27 changes and the on-TV test plan. The exact trigger on the affected TV remains unconfirmed.
 
 ### Remaining (deliberate deferrals)
 

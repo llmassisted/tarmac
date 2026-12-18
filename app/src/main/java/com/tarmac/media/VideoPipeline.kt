@@ -7,6 +7,7 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -64,6 +65,8 @@ class VideoPipeline(
         // is ~260ms of startup buffering before we give up and configure in
         // whatever state we have.
         private const val MAX_PRECONFIG_SUBMITS = 16
+        private const val INPUT_CAPACITY = 12
+        private const val INPUT_TIMEOUT_MS = 3_000L
 
         /**
          * Frame-pacing cushion. Decoded frames are scheduled for display at
@@ -130,9 +133,8 @@ class VideoPipeline(
     // longer enqueue indices afterward.
     private var codecGeneration = 0
 
-    // True while incoming NALUs are discarded after an overflow flush, until
-    // the next keyframe re-anchors the decoder. Guarded by codecLock.
-    private var droppingUntilKeyframe = false
+    private val skippedRenders = AtomicLong()
+    private var lastRenderNs = 0L
 
     private val stallDetector = VideoStallDetector()
     private var tunneled = false
@@ -162,6 +164,7 @@ class VideoPipeline(
                 if (generation != codecGeneration || mc !== codec) return
                 val p = asyncInput.removeFirstOrNull()
                 if (p != null) {
+                    codecLock.notifyAll()
                     try {
                         fillInputBuffer(mc, index, p)
                     } catch (t: Throwable) {
@@ -175,12 +178,23 @@ class VideoPipeline(
             }
         }
         override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-            synchronized(codecLock) { if (generation != codecGeneration || mc !== codec) return }
-            // Render at the frame's paced wall-clock time instead of "now" so a
-            // burst of decoded frames is spread back out to the stream cadence.
+            val catchingUp = synchronized(codecLock) {
+                if (generation != codecGeneration || mc !== codec) return
+                asyncInput.size >= INPUT_CAPACITY / 2
+            }
+            // Decode every reference, but spare the surface stale presentations.
+            // Keep showing progress even if input remains faster than the display.
             try {
-                mc.releaseOutputBuffer(index, computeRenderTimestamp(info.presentationTimeUs))
-                totalRenderedFrames.incrementAndGet()
+                val now = System.nanoTime()
+                if (catchingUp && lastRenderNs != 0L && now - lastRenderNs < 50_000_000L) {
+                    mc.releaseOutputBuffer(index, false)
+                    skippedRenders.incrementAndGet()
+                } else {
+                    if (catchingUp) pacingAnchorNs = 0L
+                    mc.releaseOutputBuffer(index, if (catchingUp) now else computeRenderTimestamp(info.presentationTimeUs))
+                    lastRenderNs = now
+                    totalRenderedFrames.incrementAndGet()
+                }
                 synchronized(codecLock) { if (mc === codec) stallDetector.output() }
             } catch (t: Throwable) {
                 totalDecoderErrors.incrementAndGet()
@@ -219,6 +233,7 @@ class VideoPipeline(
         val totalRenderedFrames: Long,
         val totalDecoderErrors: Long,
         val totalDroppedFrames: Long,
+        val skippedRenders: Long,
     )
 
     fun stats() = Stats(
@@ -232,6 +247,7 @@ class VideoPipeline(
         totalRenderedFrames = totalRenderedFrames.get(),
         totalDecoderErrors = totalDecoderErrors.get(),
         totalDroppedFrames = totalDroppedFrames.get(),
+        skippedRenders = skippedRenders.get(),
     )
 
     fun start(useHevc: Boolean = false) {
@@ -259,12 +275,14 @@ class VideoPipeline(
         publishStats(reset = true)
     }
 
-    @Synchronized
     fun stop() {
         if (!started.compareAndSet(true, false)) return
-        releaseCodecAndThread()
-        synchronized(codecLock) { clearPendingLocked() }
-        pacingAnchorNs = 0L
+        synchronized(codecLock) { codecLock.notifyAll() }
+        synchronized(this) {
+            releaseCodecAndThread()
+            synchronized(codecLock) { clearPendingLocked() }
+            pacingAnchorNs = 0L
+        }
     }
 
     /**
@@ -291,7 +309,7 @@ class VideoPipeline(
             codecThread = null
             asyncInput.clear()
             freeInputBuffers.clear()
-            droppingUntilKeyframe = false
+            lastRenderNs = 0L
             resetRequested = false
             stallDetector.output()
         }
@@ -325,7 +343,7 @@ class VideoPipeline(
             start(useHevc = isH265)
         }
         receivedFrames.incrementAndGet()
-        // Check before queuing, including while dropping frames after overflow.
+        // Check before queuing so a reset can use this frame.
         // A keyframe arriving on this call can immediately configure the replacement.
         maybeResetOnStall()
         val ptsUs = ntpTimeLocal / 1000L
@@ -373,7 +391,10 @@ class VideoPipeline(
         // can't anchor to — it produces no output, the stall detector fires
         // again, and the screen stays frozen until the sender's next
         // spontaneous IDR (the "restart AirPlay to fix it" symptom).
-        if (pending.isEmpty() && !containsKeyFrame(bytes, length, isH265)) return
+        if (pending.isEmpty() && !containsKeyFrame(bytes, length, isH265)) {
+            totalDroppedFrames.incrementAndGet()
+            return
+        }
 
         pending.addLast(Pending(bytes, ptsUs))
 
@@ -427,8 +448,7 @@ class VideoPipeline(
         publishStats(reset = true)
 
         while (pending.isNotEmpty()) {
-            val p = pending.removeFirst()
-            submitToCodec(ByteBuffer.wrap(p.bytes), p.bytes.size, p.ptsUs)
+            asyncInput.addLast(pending.removeFirst())
         }
     }
 
@@ -535,17 +555,24 @@ class VideoPipeline(
         src.get(bytes, 0, length)
         val p = Pending(bytes, ptsUs)
 
-        val isH265 = currentMime == MediaFormat.MIMETYPE_VIDEO_HEVC
         synchronized(codecLock) {
-            // Capture inside the lock so the codec we feed is the same
-            // generation as the freeInputBuffers index we pair it with.
             val c = codec ?: return
-            if (droppingUntilKeyframe) {
-                if (!containsKeyFrame(bytes, bytes.size, isH265)) {
-                    totalDroppedFrames.incrementAndGet()
-                    return
+            // A Mac may send only one IDR for the entire stream. Never discard
+            // compressed references on overflow. Slow the TCP reader until the
+            // codec consumes a buffer. The UI only drains a bounded startup
+            // buffer and must not wait for callbacks.
+            if (asyncInput.size >= INPUT_CAPACITY && Looper.myLooper() != Looper.getMainLooper()) {
+                val deadline = SystemClock.elapsedRealtime() + INPUT_TIMEOUT_MS
+                while (asyncInput.size >= INPUT_CAPACITY && started.get()) {
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    if (remaining <= 0L) {
+                        totalDroppedFrames.incrementAndGet()
+                        onFatalError?.invoke(IllegalStateException("Decoder input stalled for 3s"))
+                        return
+                    }
+                    codecLock.wait(remaining)
                 }
-                droppingUntilKeyframe = false
+                if (!started.get() || codec !== c) return
             }
             val idx = freeInputBuffers.removeFirstOrNull()
             if (idx != null) {
@@ -555,21 +582,6 @@ class VideoPipeline(
                     totalDecoderErrors.incrementAndGet()
                     resetRequested = true
                     Log.w(TAG, "submit failed: ${t.message}")
-                }
-            } else if (asyncInput.size > 30) {
-                // Dropping a single mid-GOP NALU punches a hole in the
-                // reference chain — the decoder then gets P-frames whose
-                // references never arrived and paints macroblock soup until
-                // the next IDR. On overflow, flush the whole backlog and
-                // discard until a keyframe re-anchors the stream: a brief
-                // freeze instead of visible corruption.
-                totalDroppedFrames.addAndGet(asyncInput.size.toLong())
-                asyncInput.clear()
-                if (containsKeyFrame(bytes, bytes.size, isH265)) {
-                    asyncInput.addLast(p) // restart the GOP from this keyframe
-                } else {
-                    totalDroppedFrames.incrementAndGet()
-                    droppingUntilKeyframe = true
                 }
             } else {
                 asyncInput.addLast(p)

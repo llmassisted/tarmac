@@ -56,7 +56,7 @@ class MirrorActivity : FragmentActivity(), SurfaceHolder.Callback {
                     "\naudio:${a.codecLabel} in:${a.totalFramesIn} pcm:${a.totalPcmBytesOut} err:${a.totalDecoderErrors}"
                 } ?: "\naudio: none"
                 debugOverlay.text = "${s.mime} ${s.width}x${s.height}" +
-                    "\nreceived:${s.receivedFrames} resets:${s.resets}" +
+                    "\nreceived:${s.receivedFrames} resets:${s.resets} skip:${s.skippedRenders}" +
                     "\nin:${s.totalSubmits} out:${rendered} drop:${s.totalDroppedFrames} err:${s.totalDecoderErrors}" +
                     "\nhdr:${s.hdrActive}$stallLabel" +
                     audioLine +

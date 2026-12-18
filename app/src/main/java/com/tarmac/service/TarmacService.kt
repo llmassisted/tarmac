@@ -314,6 +314,7 @@ class TarmacService : LifecycleService(), AirPlayJni.Listener {
             w.println("  size                : ${s.width}x${s.height}")
             w.println("  hdr active          : ${s.hdrActive}")
             w.println("  received / dropped  : ${s.receivedFrames} / ${s.totalDroppedFrames}")
+            w.println("  skipped renders     : ${s.skippedRenders}")
             w.println("  decoder resets      : ${s.resets}")
             w.println("  submits             : ${s.totalSubmits}")
             w.println("  rendered frames     : ${s.totalRenderedFrames}")
